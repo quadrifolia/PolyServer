@@ -757,6 +757,11 @@ EOF
     log_message "Docker pinned to ${ce_minor}.x, containerd.io to ${ctr_minor}.x (patch releases only)"
 }
 
+# A re-run on a host that already has Docker: pin it before the upgrade below, or that
+# upgrade could take Docker across a minor version. Does nothing without Docker; the
+# install paths further down call it again for a fresh install.
+pin_docker_minor
+
 log_message "===== 1. Updating system packages ====="
 safe_apt_update && apt-get upgrade -y
 
@@ -6342,6 +6347,69 @@ EOF
 
 echo "✅ Unused filesystem modules blacklisted for security"
 
+# Docker minor upgrades never come by themselves (docker-patch-only pin, see
+# pin_docker_minor), so this check mails a to-do when the repository has a newer minor of
+# docker-ce or containerd.io than the installed one: once for each new version, and again
+# every 7 days while it stays open, so it does not get lost. Silent on a host without Docker.
+# Scheduled by docker-update-check.timer (below).
+cat > /usr/local/sbin/docker-update-check << 'EOF'
+#!/bin/bash
+# Daily: is a Docker minor upgrade (planned maintenance) due?
+set -u
+STATE_DIR=/var/lib/polyserver
+STATE="$STATE_DIR/docker-update-check.last"
+REMIND_DAYS=7
+
+dpkg-query -W docker-ce >/dev/null 2>&1 || exit 0
+
+minor() { sed -E 's/^([0-9]+:)?([0-9]+\.[0-9]+)\..*/\2/'; }
+newest() { apt-cache madison "$1" 2>/dev/null | awk '{print $3}' | sort -V | tail -n1; }
+
+todo=""
+for pkg in docker-ce containerd.io; do
+    installed=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null) || continue
+    latest=$(newest "$pkg")
+    [ -n "$latest" ] || continue
+    if [ "$(echo "$installed" | minor)" != "$(echo "$latest" | minor)" ] \
+        && dpkg --compare-versions "$latest" gt "$installed"; then
+        todo="${todo}${pkg}: installed ${installed}, available ${latest}"$'\n'
+    fi
+done
+
+if [ -z "$todo" ]; then
+    rm -f "$STATE"
+    exit 0
+fi
+
+mkdir -p "$STATE_DIR"
+key=$(printf '%s' "$todo" | sha256sum | cut -d' ' -f1)
+if [ -f "$STATE" ] && [ "$(cat "$STATE")" = "$key" ] \
+    && [ -z "$(find "$STATE" -mtime +$((REMIND_DAYS - 1)) 2>/dev/null)" ]; then
+    exit 0
+fi
+
+{
+    echo "TODO on $(hostname): a Docker minor upgrade is available."
+    echo ""
+    printf '%s' "$todo"
+    echo ""
+    echo "unattended-upgrades only takes Docker patch releases (/etc/apt/preferences.d/docker-patch-only):"
+    echo "live-restore keeps the containers attached only across a patch, so a minor upgrade is"
+    echo "planned maintenance at a quiet hour:"
+    echo ""
+    echo "  1. sudo rm /etc/apt/preferences.d/docker-patch-only"
+    echo "  2. sudo apt update && sudo apt install --only-upgrade docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+    echo "  3. sudo reboot   (restarts every container; live-restore does not cover a minor jump)"
+    echo "  4. write the pin for the new minors (see the PolyServer docs / server-setup.sh pin_docker_minor)"
+    echo "  5. docker ps, and check the sites"
+    echo ""
+    echo "This mail repeats every ${REMIND_DAYS} days until the upgrade is done."
+} | mail -s "📋 TODO: Docker minor upgrade available on $(hostname)" root
+
+echo "$key" > "$STATE"
+EOF
+chmod 755 /usr/local/sbin/docker-update-check
+
 echo "===== 11.5 Creating systemd timer services for reliable security monitoring ====="
 # Each scan script lives in /usr/local/sbin and is scheduled ONLY by its timer, so it
 # runs once a day. (Previously the scripts sat in /etc/cron.daily AND the timers ran
@@ -6404,6 +6472,7 @@ create_scan_timer maldet-scan   /usr/local/sbin/maldet-scan    "Linux Malware De
 create_scan_timer clamscan      /usr/local/sbin/clamscan-daily "ClamAV Daily Virus Scan"         45min 7200
 create_scan_timer trivy-scan    /usr/local/sbin/trivy-scan     "Trivy Container Security Scan"   60min 3600 docker.service
 create_scan_timer rkhunter-scan /usr/local/sbin/rkhunter-scan  "RKHunter Rootkit Scan"           90min 1800
+create_scan_timer docker-update-check /usr/local/sbin/docker-update-check "Docker minor upgrade check" 30min 300
 
 echo "✅ Systemd timers configured for security scans (one run per day each)"
 
