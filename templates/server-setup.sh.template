@@ -2015,14 +2015,18 @@ EOF
 
 # Configure unattended-upgrades: security fixes plus Debian point releases and
 # stable-updates (Debian's default set, tested updates of the stable release; some
-# fix CVEs without a DSA). Not backports, not third-party repos (Docker, Netdata):
-# a Docker upgrade restarts all containers, so it stays manual.
+# fix CVEs without a DSA), and Docker CE (docker-ce, containerd.io, the plugins) from
+# download.docker.com: daemon.json sets "live-restore": true, so the containers keep
+# running while dockerd restarts. Docker was manual until 2026-12-06 and the hosts fell
+# eight minor versions behind. Not backports, not other third-party repos (Netdata).
+# The Docker line matches nothing on a host without Docker.
 cat > /etc/apt/apt.conf.d/50unattended-upgrades << EOF
 Unattended-Upgrade::Origins-Pattern {
     "origin=Debian,codename=\${distro_codename}-security";
     "origin=Debian,codename=\${distro_codename},label=Debian-Security";
     "origin=Debian,codename=\${distro_codename},label=Debian";
     "origin=Debian,codename=\${distro_codename}-updates";
+    "origin=Docker,label=Docker CE";
 };
 
 // Automatically reboot if required (UTC, AUTO_REBOOT_TIME; see also 51unattended-upgrades-server)
