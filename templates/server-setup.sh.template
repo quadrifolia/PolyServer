@@ -740,8 +740,14 @@ deb_installed() {
 
 pin_docker_minor() {
     local ce_minor ctr_minor
-    # without both packages installed there is nothing to pin (fresh host, Docker removed)
+    # without both packages installed there is nothing to pin (fresh host, Docker removed); a pin
+    # left from an earlier install goes, or a reinstall would still be held to that old minor
+    # (the install paths run apt before they call this function again)
     if ! deb_installed docker-ce || ! deb_installed containerd.io; then
+        if [ -f /etc/apt/preferences.d/docker-patch-only ]; then
+            rm -f /etc/apt/preferences.d/docker-patch-only
+            log_message "Docker not installed: removed the old pin /etc/apt/preferences.d/docker-patch-only"
+        fi
         return 0
     fi
     ce_minor=$(dpkg-query -W -f='${Version}' docker-ce | sed -E 's/^([0-9]+:[0-9]+\.[0-9]+)\..*/\1/')
