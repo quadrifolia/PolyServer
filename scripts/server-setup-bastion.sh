@@ -6636,6 +6636,111 @@ EOF
     echo "✅ Unattended reboot warning system configured"
 fi
 
+# OVH monitoring around reboots (same as server-setup.sh.template): monitoring off
+# on clean shutdown, on after boot, so the 04:40 reboot sends no OVH technician.
+# Opt-in: inactive until /etc/polyserver/ovh-api.conf exists (root, 600) with
+# OVH_ENDPOINT, OVH_SERVICE_NAME, OVH_APP_KEY, OVH_APP_SECRET, OVH_CONSUMER_KEY.
+if [ "$EUID" -eq 0 ]; then
+    echo "Installing OVH monitoring toggle for reboots..."
+    mkdir -p /etc/polyserver
+    cat > /usr/local/bin/ovh-monitoring-toggle << 'EOF'
+#!/bin/bash
+# ovh-monitoring-toggle on|off|status [--retry]: OVH monitoring of this dedicated server
+# around reboots. --retry (used by ovh-monitoring.service at boot) retries for ~2.5 min.
+# Config: /etc/polyserver/ovh-api.conf (root, 600).
+set -u
+CONF=/etc/polyserver/ovh-api.conf
+if [ ! -r "$CONF" ]; then
+    [ "${1:-}" = status ] && echo "$CONF missing or not readable (run with sudo)" >&2
+    exit 0
+fi
+# shellcheck source=/dev/null
+. "$CONF"
+for v in OVH_SERVICE_NAME OVH_APP_KEY OVH_APP_SECRET OVH_CONSUMER_KEY; do
+    if [ -z "${!v:-}" ]; then
+        echo "$v missing in $CONF" >&2
+        logger -p daemon.err -t ovh-monitoring "$v missing in $CONF"
+        exit 1
+    fi
+done
+ENDPOINT="${OVH_ENDPOINT:-https://eu.api.ovh.com/1.0}"
+URL="$ENDPOINT/dedicated/server/$OVH_SERVICE_NAME"
+
+# api METHOD BODY: signed request; prints the response body, then the HTTP code on the last line.
+api() {
+    local ts sig
+    ts=$(curl -fsS --max-time 5 "$ENDPOINT/auth/time") || return 1
+    sig="\$1\$$(printf '%s' "$OVH_APP_SECRET+$OVH_CONSUMER_KEY+$1+$URL+$2+$ts" | sha1sum | cut -d' ' -f1)"
+    local args=(-sS --max-time 10 -w '\n%{http_code}' -X "$1" "$URL"
+        -H 'Content-Type: application/json'
+        -H "X-Ovh-Application: $OVH_APP_KEY"
+        -H "X-Ovh-Consumer: $OVH_CONSUMER_KEY"
+        -H "X-Ovh-Timestamp: $ts"
+        -H "X-Ovh-Signature: $sig")
+    [ -n "$2" ] && args+=(--data "$2")
+    curl "${args[@]}"
+}
+
+case "${1:-}" in
+    status)
+        OUT=$(api GET '') || { echo "OVH API not reachable" >&2; exit 1; }
+        CODE=$(tail -n1 <<< "$OUT")
+        if [ "$CODE" != 200 ]; then echo "HTTP $CODE: $(head -n -1 <<< "$OUT")" >&2; exit 1; fi
+        grep -o '"\(monitoring\|noIntervention\)": *[a-z]*' <<< "$OUT"
+        exit 0 ;;
+    on)  VALUE=true ;;
+    off) VALUE=false ;;
+    *)   echo "Usage: $0 on|off|status [--retry]" >&2; exit 2 ;;
+esac
+
+BODY="{\"monitoring\":$VALUE}"
+TRIES=1; [ "${2:-}" = --retry ] && TRIES=10
+CODE=none; MSG=
+for i in $(seq 1 "$TRIES"); do
+    if OUT=$(api PUT "$BODY"); then
+        CODE=$(tail -n1 <<< "$OUT")
+        if [ "$CODE" = 200 ]; then
+            logger -t ovh-monitoring "OVH monitoring set to $VALUE"
+            exit 0
+        fi
+        MSG=$(head -n -1 <<< "$OUT")
+    fi
+    [ "$i" -lt "$TRIES" ] && sleep 15
+done
+echo "Failed to set OVH monitoring to $VALUE (HTTP $CODE): $MSG" >&2
+logger -p daemon.err -t ovh-monitoring "Failed to set OVH monitoring to $VALUE (HTTP $CODE): $MSG"
+exit 1
+EOF
+    chmod 755 /usr/local/bin/ovh-monitoring-toggle
+
+    cat > /etc/systemd/system/ovh-monitoring.service << 'EOF'
+[Unit]
+Description=OVH monitoring off during clean shutdown/reboot, on after boot
+ConditionPathExists=/etc/polyserver/ovh-api.conf
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/ovh-monitoring-toggle on --retry
+ExecStop=/usr/local/bin/ovh-monitoring-toggle off
+TimeoutStartSec=300
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable ovh-monitoring.service >/dev/null 2>&1
+    if [ -f /etc/polyserver/ovh-api.conf ]; then
+        systemctl restart ovh-monitoring.service || true
+        echo "✅ OVH monitoring toggle active"
+    else
+        echo "ℹ️  OVH monitoring toggle installed, inactive until /etc/polyserver/ovh-api.conf exists"
+    fi
+fi
+
 if [ "$INSTALL_SURICATA" = true ]; then
     # Suricata Rules Maintenance
     echo "Setting up Suricata rules maintenance..."
